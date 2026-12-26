@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""ZET Edge Control — Linux GUI for Winbond 0416:b23c keyboards.
+
+0x08 lower strip was confirmed on the author's ZET Edge.
+0x07 key lighting is based on a public protocol reverse-engineering report for
+another 0416:b23c keyboard; it is deliberately manual/experimental here.
+"""
+import colorsys
+import glob
+import json
+import math
+import os
+import threading
+import tkinter as tk
+from tkinter import colorchooser, messagebox, ttk
+
+VID, PID, INTERFACE = "00000416", "0000B23C", ":1.2/"
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "zet-edge-control")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "settings.json")
+APP_DATA = os.path.join(os.path.expanduser("~"), ".local", "share", "zet-edge-control")
+ICON_FILE = os.path.join(APP_DATA, "zet-edge-control.png")
+PRESETS = ["#ff3333", "#ff8c24", "#ffe34d", "#55d66b", "#35c9d8", "#438bff", "#b879ed", "#ffffff"]
+KEY_EFFECTS = {
+    "Статичный цвет": 0, "Дыхание": 1, "Волна": 2, "Неон": 3,
+    "Змейка": 5, "Реакция на нажатие": 6, "Аврора": 7, "Рябь": 8,
+}
+STRIP_EFFECTS = {"Статичный цвет": "static", "Дыхание": "breath", "Радуга": "rainbow", "Плавная смена": "cycle", "Мигание": "blink"}
+
+
+def find_hidraw():
+    for node in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            vals = {}
+            with open(os.path.join(node, "device", "uevent"), encoding="utf-8") as f:
+                for line in f:
+                    if "=" in line:
+                        k, v = line.rstrip().split("=", 1)
+                        vals[k] = v
+            path = os.path.realpath(os.path.join(node, "device"))
+            if vals.get("HID_ID", "").endswith(f"{VID}:{PID}") and INTERFACE in path:
+                return "/dev/" + os.path.basename(node)
+        except OSError:
+            pass
+    return None
+
+
+def valid_color(value, fallback):
+    try:
+        if isinstance(value, str) and len(value) == 7 and value[0] == "#":
+            int(value[1:], 16)
+            return value.lower()
+    except ValueError:
+        pass
+    return fallback
+
+
+def load_settings():
+    data = {"strip_color": "#35c9d8", "strip_brightness": 100, "strip_speed": 50,
+            "strip_effect": "static", "key_color": "#35c9d8", "key_bg": "#000000",
+            "key_brightness": 3, "key_speed": 2, "key_effect": 0, "favorites": []}
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            data.update(raw)
+    except (OSError, ValueError, TypeError):
+        pass
+    data["strip_color"] = valid_color(data.get("strip_color"), "#35c9d8")
+    data["key_color"] = valid_color(data.get("key_color"), "#35c9d8")
+    data["key_bg"] = valid_color(data.get("key_bg"), "#000000")
+    for key, default, low, high in [("strip_brightness",100,0,100),("strip_speed",50,1,100),("key_brightness",3,0,4),("key_speed",2,0,4)]:
+        try: data[key] = max(low, min(high, int(data[key])))
+        except (ValueError, TypeError): data[key] = default
+    if data.get("strip_effect") not in STRIP_EFFECTS.values(): data["strip_effect"] = "static"
+    if data.get("key_effect") not in KEY_EFFECTS.values(): data["key_effect"] = 0
+    if not isinstance(data.get("favorites"), list): data["favorites"] = []
+    data["favorites"] = [valid_color(c, "") for c in data["favorites"] if valid_color(c, "")][:16]
+    return data
+
+
+def save_settings(data):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+
+def rgb(color):
+    return tuple(int(color[i:i+2], 16) for i in (1, 3, 5))
+
+
+def hid_write(report):
+    dev = find_hidraw()
+    if not dev:
+        raise RuntimeError("Не найден HID-интерфейс 1.2 клавиатуры Winbond 0416:b23c.")
+    if len(report) != 64:
+        raise RuntimeError("Внутренняя ошибка: HID-отчёт должен быть 64 байта.")
+    fd = os.open(dev, os.O_WRONLY)
+    try:
+        count = os.write(fd, report)
+    finally:
+        os.close(fd)
+    if count != 64:
+        raise RuntimeError(f"HID записал {count}/64 байт.")
+    return dev
+
+
+def send_strip(color, brightness):
+    r, g, b = (round(v * brightness / 100) for v in rgb(color))
+    # This exact 0x08 report has been tested on this user's ZET Edge.
+    return hid_write(bytes([1, 8, 0, 0, 0, 13, 0, 4, 3, r, g, b, 0, 0, 0, 0, 0] + [0] * 47))
+
+
+def send_keys_mode(effect, brightness, speed, fg, bg, direction=0, full_color=False):
+    """Experimental 0x07 mode packet; compatibility with ZET Edge needs user test."""
+    fr, fg_, fb = rgb(fg)
+    br, bg_, bb = rgb(bg)
+    packet = bytes([1, 7, 0, 0, 0, 14, int(effect), int(brightness), int(speed),
+                    fr, fg_, fb, br, bg_, bb, int(direction), 1 if full_color else 0] + [0] * 47)
+    return hid_write(packet)
+
+
+class App:
+    BG, PANEL, FG, MUTED, ACCENT = "#17191d", "#22252b", "#f1f3f5", "#aab0b8", "#e0a84b"
+    def __init__(self, root):
+        self.root = root
+        root.title("ZET Edge Control")
+        root.geometry("720x650")
+        root.minsize(640, 590)
+        root.configure(bg=self.BG)
+        self.data = load_settings()
+        self.strip_color = self.data["strip_color"]
+        self.strip_brightness = self.data["strip_brightness"]
+        self.strip_speed = self.data["strip_speed"]
+        self.strip_effect = self.data["strip_effect"]
+        self.key_color = self.data["key_color"]
+        self.key_bg = self.data["key_bg"]
+        self.key_brightness = self.data["key_brightness"]
+        self.key_speed = self.data["key_speed"]
+        self.key_effect = self.data["key_effect"]
+        self.favorites = self.data["favorites"]
+        self.running = False
+        self.phase = 0
+        self.tray = None
+        self._style()
+        self._build()
+        self._detect()
+        root.protocol("WM_DELETE_WINDOW", self.hide_or_close)
+
+    def _style(self):
+        style = ttk.Style()
+        try: style.theme_use("clam")
+        except tk.TclError: pass
+        style.configure("TNotebook", background=self.BG, borderwidth=0)
+        style.configure("TNotebook.Tab", background=self.PANEL, foreground=self.FG, padding=(18, 9))
+        style.map("TNotebook.Tab", background=[("selected", "#3a414b")])
+        style.configure("TFrame", background=self.BG)
+        style.configure("TLabel", background=self.BG, foreground=self.FG)
+        style.configure("TButton", padding=7)
+        style.configure("TCombobox", fieldbackground=self.PANEL, background=self.PANEL, foreground=self.FG)
+
+    def label(self, parent, text, **kw):
+        return tk.Label(parent, text=text, bg=kw.pop("bg", self.BG), fg=kw.pop("fg", self.FG), **kw)
+
+    def button(self, parent, text, command, **kw):
+        return tk.Button(parent, text=text, command=command, relief="flat", bd=0, padx=11, pady=7,
+                         bg=kw.pop("bg", "#343942"), fg=kw.pop("fg", self.FG),
+                         activebackground="#454c57", activeforeground=self.FG, **kw)
+
+    def _build(self):
+        head = tk.Frame(self.root, bg=self.BG); head.pack(fill="x", padx=22, pady=(16, 8))
+        self.label(head, "ZET EDGE CONTROL", font=("Sans", 20, "bold")).pack(side="left")
+        self.device = self.label(head, "Проверка устройства…", fg=self.MUTED); self.device.pack(side="right")
+        self.tabs = ttk.Notebook(self.root); self.tabs.pack(fill="both", expand=True, padx=18, pady=8)
+        self.keys_tab = ttk.Frame(self.tabs); self.strip_tab = ttk.Frame(self.tabs); self.about_tab = ttk.Frame(self.tabs)
+        self.tabs.add(self.keys_tab, text="Подсветка клавиш")
+        self.tabs.add(self.strip_tab, text="Нижняя полоса")
+        self.tabs.add(self.about_tab, text="О программе")
+        self._build_keys(); self._build_strip(); self._build_about()
+        self.status = self.label(self.root, "Готово", fg=self.MUTED, wraplength=680, justify="center")
+        self.status.pack(fill="x", padx=16, pady=(0, 12))
+
+    def _color_row(self, parent, title, attr, choose_command):
+        row = tk.Frame(parent, bg=self.BG); row.pack(fill="x", padx=28, pady=7)
+        self.label(row, title, width=22, anchor="w", fg=self.MUTED).pack(side="left")
+        preview = tk.Label(row, bg=getattr(self, attr), width=12, height=2, relief="solid", bd=1)
+        preview.pack(side="left", padx=8)
+        self.button(row, "Выбрать цвет…", choose_command).pack(side="left")
+        setattr(self, attr + "_preview", preview)
+
+    def _build_keys(self):
+        p = self.keys_tab
+        self.label(p, "НАСТРОЙКА ПОДСВЕТКИ КЛАВИШ", font=("Sans", 14, "bold")).pack(pady=(18, 5))
+        self.label(p, "Протокол 0x07 · экспериментальная поддержка для Winbond 0416:b23c", fg=self.MUTED).pack(pady=(0, 12))
+        self._color_row(p, "Основной цвет", "key_color", self.pick_key_color)
+        self._color_row(p, "Фоновый цвет", "key_bg", self.pick_key_bg)
+        row = tk.Frame(p, bg=self.BG); row.pack(fill="x", padx=28, pady=8)
+        self.label(row, "Эффект", width=22, anchor="w", fg=self.MUTED).pack(side="left")
+        self.key_effect_var = tk.StringVar(value=next(k for k,v in KEY_EFFECTS.items() if v == self.key_effect))
+        ttk.Combobox(row, textvariable=self.key_effect_var, values=list(KEY_EFFECTS), state="readonly", width=27).pack(side="left", padx=8)
+        self.key_bright_var = tk.IntVar(value=self.key_brightness)
+        self.key_speed_var = tk.IntVar(value=self.key_speed)
+        self._scale(p, "Яркость контроллера (0–4)", self.key_bright_var, 0, 4)
+        self._scale(p, "Скорость эффекта (0–4)", self.key_speed_var, 0, 4)
+        self.button(p, "Применить к клавишам · тест", self.apply_keys, bg=self.ACCENT, fg="#17191d").pack(pady=14)
+        note = ("Важно: режимы 0x07 описаны для другой клавиатуры с тем же USB ID.\n"
+                "На ZET Edge совместимость пока не подтверждена. Нажатие кнопки отправит один режимный отчёт.\n"
+                "Если подсветка поведёт себя необычно, отключи и снова подключи клавиатуру.")
+        self.label(p, note, fg="#e5bd78", justify="center", wraplength=630).pack(padx=18, pady=8)
+
+    def _scale(self, parent, title, var, low, high):
+        row = tk.Frame(parent, bg=self.BG); row.pack(fill="x", padx=28, pady=4)
+        self.label(row, title, width=26, anchor="w", fg=self.MUTED).pack(side="left")
+        tk.Scale(row, from_=low, to=high, orient="horizontal", variable=var, showvalue=True,
+                 bg=self.BG, fg=self.FG, troughcolor="#424751", highlightthickness=0,
+                 activebackground=self.ACCENT, length=300).pack(side="left", fill="x", expand=True)
+
+    def _build_strip(self):
+        p = self.strip_tab
+        self.label(p, "НИЖНЯЯ СВЕТОВАЯ ПОЛОСА", font=("Sans", 14, "bold")).pack(pady=(18, 8))
+        self.strip_preview = tk.Frame(p, bg=self.strip_color, height=58, highlightthickness=1, highlightbackground="#50545c")
+        self.strip_preview.pack(fill="x", padx=30, pady=8); self.strip_preview.pack_propagate(False)
+        self.strip_hex = self.label(p, self.strip_color.upper(), fg=self.MUTED, font=("Monospace", 11, "bold")); self.strip_hex.pack()
+        row = tk.Frame(p, bg=self.BG); row.pack(pady=8)
+        self.button(row, "Выбрать цвет…", self.pick_strip_color).pack(side="left", padx=4)
+        self.button(row, "Применить", self.apply_strip, bg=self.ACCENT, fg="#17191d").pack(side="left", padx=4)
+        self.button(row, "В избранное ★", self.add_favorite).pack(side="left", padx=4)
+        self.label(p, "Быстрые цвета", fg=self.MUTED).pack(pady=(8, 3))
+        pal = tk.Frame(p, bg=self.BG); pal.pack()
+        for c in PRESETS:
+            tk.Button(pal, bg=c, activebackground=c, width=5, relief="flat", command=lambda x=c:self.set_strip_color(x)).pack(side="left", padx=3)
+        self.fav_frame = tk.Frame(p, bg=self.BG); self.fav_frame.pack(pady=5); self._draw_favorites()
+        self.strip_bright_var = tk.IntVar(value=self.strip_brightness)
+        self._scale(p, "Яркость (программная)", self.strip_bright_var, 0, 100)
+        row = tk.Frame(p, bg=self.BG); row.pack(fill="x", padx=28, pady=7)
+        self.label(row, "Эффект", width=22, anchor="w", fg=self.MUTED).pack(side="left")
+        self.strip_effect_var = tk.StringVar(value=next(k for k,v in STRIP_EFFECTS.items() if v == self.strip_effect))
+        ttk.Combobox(row, textvariable=self.strip_effect_var, values=list(STRIP_EFFECTS), state="readonly", width=27).pack(side="left", padx=8)
+        self.strip_speed_var = tk.IntVar(value=self.strip_speed)
+        self._scale(p, "Скорость эффекта", self.strip_speed_var, 1, 100)
+        row = tk.Frame(p, bg=self.BG); row.pack(pady=7)
+        self.button(row, "▶ Запустить эффект", self.start_strip_effect, bg="#315b45").pack(side="left", padx=4)
+        self.button(row, "■ Остановить", self.stop_strip_effect).pack(side="left", padx=4)
+
+    def _build_about(self):
+        p = self.about_tab
+        self.label(p, "ZET EDGE CONTROL", font=("Sans", 18, "bold")).pack(pady=(28, 8))
+        self.label(p, "Linux · Winbond HID · 0416:b23c", fg=self.MUTED).pack()
+        text = ("Поддержка нижней полосы: проверена на ZET GAMING Edge Kailh Box Red.\n\n"
+                "Поддержка подсветки клавиш: экспериментальный режим на основе\n"
+                "публичного описания протокола другого устройства с тем же USB ID.\n\n"
+                "Приложение использует стандартные Python/Tkinter и HID raw интерфейсы.\n"
+                "Для системного трея используются pystray и Pillow из отдельного venv.\n\n"
+                "Проект не отправляет команды клавишам автоматически при запуске.")
+        self.label(p, text, fg=self.MUTED, justify="center", wraplength=620).pack(padx=20, pady=20)
+
+    def _save(self):
+        self.data.update(strip_color=self.strip_color, strip_brightness=self.strip_brightness,
+                         strip_speed=self.strip_speed, strip_effect=self.strip_effect,
+                         key_color=self.key_color, key_bg=self.key_bg,
+                         key_brightness=self.key_brightness, key_speed=self.key_speed,
+                         key_effect=self.key_effect, favorites=self.favorites)
+        save_settings(self.data)
+
+    def _detect(self):
+        d = find_hidraw()
+        self.device.configure(text=f"Устройство: {d}" if d else "Клавиатура не найдена",
+                               fg="#75d69a" if d else "#f0a0a0")
+
+    def pick_key_color(self):
+        c = colorchooser.askcolor(color=self.key_color, title="Цвет клавиш")
+        if c and c[1]: self.key_color = c[1].lower(); self.key_color_preview.configure(bg=self.key_color); self._save()
+
+    def pick_key_bg(self):
+        c = colorchooser.askcolor(color=self.key_bg, title="Фоновый цвет клавиш")
+        if c and c[1]: self.key_bg = c[1].lower(); self.key_bg_preview.configure(bg=self.key_bg); self._save()
+
+    def apply_keys(self):
+        self.key_effect = KEY_EFFECTS[self.key_effect_var.get()]
+        self.key_brightness = self.key_bright_var.get(); self.key_speed = self.key_speed_var.get()
+        try:
+            dev = send_keys_mode(self.key_effect, self.key_brightness, self.key_speed, self.key_color, self.key_bg)
+            self._save()
+            self.status.configure(text=f"Экспериментальный режим отправлен · {dev}. Проверь подсветку клавиш.", fg="#e5bd78")
+        except Exception as e:
+            self.status.configure(text=str(e), fg="#f0a0a0"); self._detect()
+
+    def pick_strip_color(self):
+        c = colorchooser.askcolor(color=self.strip_color, title="Цвет нижней полосы")
+        if c and c[1]: self.set_strip_color(c[1]); self.apply_strip()
+
+    def set_strip_color(self, c):
+        self.strip_color = c.lower(); self._preview_strip(); self._save()
+
+    def _preview_strip(self, c=None):
+        c = c or self.strip_color
+        self.strip_preview.configure(bg=c); self.strip_hex.configure(text=f"{c.upper()} · {self.strip_brightness}%")
+
+    def apply_strip(self):
+        self.stop_strip_effect(save=False)
+        self.strip_brightness = self.strip_bright_var.get()
+        self.strip_speed = self.strip_speed_var.get()
+        try:
+            dev = send_strip(self.strip_color, self.strip_brightness)
+            self._save(); self._preview_strip()
+            self.status.configure(text=f"Цвет нижней полосы применён · {dev}", fg="#75d69a")
+        except Exception as e: self.status.configure(text=str(e), fg="#f0a0a0"); self._detect()
+
+    def add_favorite(self):
+        if self.strip_color not in self.favorites: self.favorites.append(self.strip_color)
+        self.favorites = self.favorites[-16:]; self._draw_favorites(); self._save()
+        self.status.configure(text="Цвет добавлен в избранное.", fg="#75d69a")
+
+    def _draw_favorites(self):
+        for w in self.fav_frame.winfo_children(): w.destroy()
+        for c in self.favorites:
+            tk.Button(self.fav_frame, bg=c, activebackground=c, width=4, relief="flat",
+                      command=lambda x=c:self.set_strip_color(x)).pack(side="left", padx=2)
+
+    def start_strip_effect(self):
+        self.stop_strip_effect(save=False)
+        self.strip_effect = STRIP_EFFECTS[self.strip_effect_var.get()]
+        self.strip_brightness = self.strip_bright_var.get(); self.strip_speed = self.strip_speed_var.get()
+        self.phase = 0; self.running = True; self._save(); self._strip_tick()
+
+    def stop_strip_effect(self, save=True):
+        self.running = False
+        if save:
+            self.strip_effect = "static"
+            self.strip_effect_var.set("Статичный цвет")
+            self.strip_brightness = self.strip_bright_var.get()
+            try:
+                send_strip(self.strip_color, self.strip_brightness)
+                self._preview_strip()
+                self.status.configure(text="Эффект остановлен · статичный цвет восстановлен.", fg=self.MUTED)
+            except Exception as e:
+                self.status.configure(text=str(e), fg="#f0a0a0")
+            self._save()
+
+    def _strip_tick(self):
+        if not self.running: return
+        t = self.phase; mode = self.strip_effect
+        if mode == "breath":
+            k = (math.sin(t / 18) + 1) / 2
+            c = "#%02x%02x%02x" % tuple(round(v*k) for v in rgb(self.strip_color))
+        elif mode == "rainbow": c = "#%02x%02x%02x" % tuple(round(v*255) for v in colorsys.hsv_to_rgb((t/180)%1, 1, 1))
+        elif mode == "cycle": c = PRESETS[int(t/18)%len(PRESETS)]
+        elif mode == "blink": c = self.strip_color if int(t/10)%2 == 0 else "#000000"
+        else: c = self.strip_color
+        try: send_strip(c, self.strip_brightness)
+        except Exception as e: self.running = False; self.status.configure(text=str(e), fg="#f0a0a0"); return
+        self._preview_strip(c)
+        self.phase += max(1, round(self.strip_speed/25))
+        self.root.after(max(70, 260-self.strip_speed*2), self._strip_tick)
+
+    def _ensure_tray(self):
+        if self.tray: return True
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+            if os.path.exists(ICON_FILE): im = Image.open(ICON_FILE).convert("RGBA").resize((64,64))
+            else:
+                im = Image.new("RGBA", (64,64), self.BG); d = ImageDraw.Draw(im)
+                d.rounded_rectangle((7,7,57,57), radius=12, fill="#35c9d8")
+            menu = pystray.Menu(pystray.MenuItem("Открыть", lambda icon,item:self.root.after(0,self.root.deiconify)),
+                                pystray.MenuItem("Выход", lambda icon,item:self.root.after(0,self.quit)))
+            self.tray = pystray.Icon("zet-edge-control", im, "ZET Edge Control", menu)
+            threading.Thread(target=self.tray.run, daemon=True).start()
+            return True
+        except Exception:
+            return False
+
+    def hide_or_close(self):
+        if self._ensure_tray():
+            self.root.withdraw(); self.status.configure(text="Приложение работает в системном трее.", fg=self.MUTED)
+        else:
+            self.running = False; self.root.destroy()
+
+    def quit(self):
+        self.running = False
+        if self.tray:
+            try: self.tray.stop()
+            except Exception: pass
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    try:
+        if os.path.exists(ICON_FILE):
+            icon = tk.PhotoImage(file=ICON_FILE)
+            root.iconphoto(True, icon)
+            root._app_icon = icon
+    except tk.TclError:
+        pass
+    App(root)
+    root.mainloop()
